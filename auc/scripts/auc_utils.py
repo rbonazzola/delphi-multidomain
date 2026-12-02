@@ -1,30 +1,15 @@
 import numpy as np
-from scipy.stats import mannwhitneyu
+from scipy.stats import mannwhitneyu, rankdata
 import torch
 
 
 def compute_midrank(x):
-    """Computes midranks.
-    Args:
-       x - a 1D numpy array
-    Returns:
-       array of midranks
+    """Midranks (1-based; ties get the mean of their ranks), as float32.
+
+    scipy's rankdata(method="average") gives the same values as the former pure-Python loop, which
+    was most of the time of the AUC step (it is called 3 times per disease x sex x age bin).
     """
-    J = np.argsort(x)
-    Z = x[J]
-    N = len(x)
-    T = np.zeros(N, dtype=np.float32)
-    i = 0
-    while i < N:
-        j = i
-        while j < N and Z[j] == Z[i]:
-            j += 1
-        T[i:j] = 0.5 * (i + j - 1)
-        i = j
-    T2 = np.empty(N, dtype=np.float32)
-    # +1 → ranks start from 1 in DeLong's formula
-    T2[J] = T + 1
-    return T2
+    return rankdata(x, method="average").astype(np.float32)
 
 
 def fastDeLong(predictions_sorted_transposed, label_1_count):

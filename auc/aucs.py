@@ -260,6 +260,216 @@ def process_disease(logits_for_token, token_id, lookup_disease, block_size, case
     return rows
 
 
+def _flat_positions(cases, controls, block_size, case_offset):
+    """Flat indices (subject_idx * block_size + position) of the scores that compute_auc_from_indices
+    reads: cases at [case // block_size, case % block_size - case_offset] (a negative position wraps to
+    the end of the same row, as numpy indexing does), controls at their own index."""
+    cases = np.asarray(cases, dtype=np.int64)
+    rows, cols = cases // block_size, (cases % block_size - case_offset) % block_size
+    return rows * block_size + cols, np.asarray(controls, dtype=np.int64)
+
+
+def process_disease_scores(scores, token_id, lookup_disease):
+    """Like process_disease, for the scores of one token at the positions of `lookup_disease`:
+    {(sex, age_range): (case positions, control positions)}, indices into `scores`."""
+    from auc.scripts.auc_utils import compute_all_stats
+
+    rows = []
+    for age_range in AGE_RANGES:
+        for sex in ["female", "male"]:
+            case, ctrl = lookup_disease.get((sex, age_range), EMPTY)
+            stats = compute_all_stats(scores[case], scores[ctrl])
+            stats.update({
+                "domain": token_id[0],
+                "token_id": token_id[1],
+                "age_start": age_range[0],
+                "age_end": age_range[1],
+                "sex": sex,
+                "n_case": len(case),
+                "n_ctrl": len(ctrl),
+            })
+            rows.append(stats)
+    return rows
+
+
+def case_control_lookup(tokens_df, predicted_tokens, washout_days=DEFAULT_WASHOUT_DAYS, n_jobs=1):
+    """Cases and controls of each token, as in evaluate_aucs: ({(domain, token_id): {(sex, (a0, a1)):
+    (case global indices, control global indices)}}, case_offset). A case is scored at its index - case_offset
+    (see compute_auc_from_indices); a control at its index: one random position (seed 42) per subject and age
+    bin, among the subjects of the same sex without the token. tokens_df: as returned by
+    `_forward_pass_embeddings_and_tokens` or `load_forward_cache` (columns are added to it)."""
+    print("Building case/control indices...")
+    if washout_days > 0:
+        tokens_df = add_washout_previous(tokens_df, washout_days)
+
+    # Precompute age masks
+    age_masks = {}
+    for (a0, a1) in AGE_RANGES:
+        age_masks[(a0, a1)] = tokens_df.age.between(
+            a0 * DAYS_PER_YEAR, a1 * DAYS_PER_YEAR, inclusive="right"
+        ).to_numpy()
+
+    # Group tokens by sex and disease
+    by_disease_dfs = {}
+    case_subjects = dict(female={}, male={})
+    ctrl_subjects = dict(female={}, male={})
+
+    for sex, sex_id in SEX_TOKENS.items():
+        tokens_sex = tokens_df.query("sex == @sex_id")
+        _by_disease = dict(list(tokens_sex.groupby(["domain", "token_id"])))
+        by_disease_dfs[sex_id] = _by_disease
+
+        unique_subjects = tokens_sex.subject_id.unique()
+
+        for (domain_name, token_id) in predicted_tokens:
+            if (domain_name, token_id) not in _by_disease:
+                continue
+            case_subjects[sex][domain_name, token_id] = _by_disease[(domain_name, token_id)].subject_id
+            cases_ids = set(case_subjects[sex][(domain_name, token_id)])
+            ctrl_subjects[sex][(domain_name, token_id)] = unique_subjects[
+                ~pd.Series(unique_subjects).isin(cases_ids)
+            ]
+
+    # Precompute arrays for parallel extraction
+    all_sids = {
+        sex_id: tokens_df.loc[tokens_df.sex == sex_id, "subject_id"].unique()
+        for sex_id in SEX_TOKENS.values()
+    }
+
+    tok_subj = tokens_df["subject_id"].to_numpy()
+    tok_sex = tokens_df["sex"].to_numpy()
+    tok_gidx = tokens_df["global_idx"].to_numpy()
+
+    # (case index, age used for the age bin) per disease; the case is scored at index - case_offset
+    disease_idx, case_offset = case_scoring_arrays(by_disease_dfs, washout_days)
+
+    del by_disease_dfs, tokens_df
+
+    # Parallel extraction
+    print("Extracting case/control indices...")
+    tasks = [
+        (sex, sex_id, a0, a1)
+        for sex, sex_id in SEX_TOKENS.items()
+        for (a0, a1) in AGE_RANGES
+    ]
+
+    _cc_args = (
+        (sex, sex_id, a0, a1,
+         all_sids, tok_subj, tok_sex, tok_gidx,
+         age_masks[(a0, a1)],
+         ctrl_subjects[sex],
+         disease_idx[sex_id])
+        for sex, sex_id, a0, a1 in tqdm(tasks, desc="Case/ctrl indices")
+    )
+    if n_jobs == 1:
+        results = [extract_case_ctrl_for_sex_age(*a) for a in _cc_args]
+    else:
+        results = Parallel(n_jobs=n_jobs, backend="threading")(
+            delayed(extract_case_ctrl_for_sex_age)(*a) for a in _cc_args
+        )
+
+    ctrl_indices, case_indices = {}, {}
+    for local_ctrl, local_case in results:
+        ctrl_indices.update(local_ctrl)
+        case_indices.update(local_case)
+    del results
+
+    # Build lookup
+    case_indices_df = pd.Series(case_indices).to_frame()
+    case_indices_df = case_indices_df.loc[case_indices_df.apply(lambda x: len(x[0]) > 0, axis=1)]
+
+    ctrl_indices_df = pd.Series(ctrl_indices).to_frame()
+
+    case_ctrl_df = (
+        case_indices_df
+        .merge(ctrl_indices_df, left_index=True, right_index=True)
+        .reset_index()
+        .rename({"0_x": "cases", "0_y": "controls"}, axis=1)
+    )
+
+    case_ctrl_lookup = defaultdict(dict)
+    for row in case_ctrl_df.itertuples(index=False):
+        case_ctrl_lookup[(row.level_2, row.level_3)][
+            (row.level_0, row.level_1)
+        ] = (row.cases, row.controls.astype(int))
+
+    del case_ctrl_df, case_indices, ctrl_indices
+    gc.collect()
+
+    return case_ctrl_lookup, case_offset
+
+
+def score_positions(case_ctrl_lookup, block_size, case_offset):
+    """The flat positions (subject_idx * block_size + position) that the cases and controls of
+    `case_control_lookup` are scored at, sorted and unique; and the same lookup with indices into them."""
+    flat = {
+        tok: {cell: _flat_positions(case, ctrl, block_size, case_offset) for cell, (case, ctrl) in cells.items()}
+        for tok, cells in case_ctrl_lookup.items()
+    }
+    positions = np.unique(np.concatenate(
+        [np.empty(0, dtype=np.int64)] + [p for cells in flat.values() for pair in cells.values() for p in pair]))
+    compact = {
+        tok: {cell: tuple(np.searchsorted(positions, p) for p in pair) for cell, pair in cells.items()}
+        for tok, cells in flat.items()
+    }
+    return positions, compact
+
+
+class ScoringInputs:
+    """The output embeddings at the scored positions only, to compute AUC scores of blocks of tokens.
+
+    Computing h @ W[token] over every position, one token at a time, re-reads the whole of h (and, on CPU,
+    converts it to fp32) per token. Here h is gathered at the needed positions once (on CPU, converted to fp32
+    once), with the same arithmetic as _matmul_half, so the scores are bit-identical: fp16 matmul of a block of
+    tokens on CUDA; on CPU, one fp32 matrix-vector product per token, rounded to fp16.
+    """
+
+    def __init__(self, model, embeddings, positions, block_size, logit_offsets=None, score_transform="logit"):
+        n_embd = embeddings.shape[-1]
+        pos_t = torch.from_numpy(np.asarray(positions, dtype=np.int64)).to(embeddings.device)
+        h_sel = embeddings.reshape(-1, n_embd)[pos_t]                      # [P, n_embd], fp16
+        self.h = h_sel if h_sel.device.type != "cpu" else h_sel.float()
+        self.subject_idx = pos_t // block_size
+        self.model, self.logit_offsets, self.score_transform = model, logit_offsets, score_transform
+        self.logsumexp = {}
+        if score_transform == "softmax":
+            print("Precomputing per-domain softmax normalizers...")
+            for dname in tqdm(model.predicted_domains, desc="Softmax normalizers"):
+                lse = _domain_softmax_logsumexp(
+                    embeddings, model.embed._get_domain_weight(dname),
+                    logit_offset=None if logit_offsets is None else logit_offsets.get(dname),
+                )
+                self.logsumexp[dname] = lse.reshape(-1)[pos_t]
+                del lse
+
+    def scores(self, domain_name, token_ids):
+        """[P, len(token_ids)] AUC scores of tokens of one domain at the positions, as numpy."""
+        token_ids = list(token_ids)
+        with torch.no_grad():
+            w = self.model.embed._get_domain_weight(domain_name)[token_ids]  # [B, n_embd]
+            if self.h.device.type == "cpu":
+                # One matrix-vector product per token, as _matmul_half: the same fp32 sums, so the same fp16
+                # scores (a matrix-matrix product sums in another order and changes ~1 score in 1000 by 1 ulp)
+                logit = torch.stack([(self.h @ w[j].float()).half() for j in range(len(token_ids))], dim=1)
+            else:
+                logit = (self.h @ w.T.half()).half()
+            if self.logit_offsets is not None and domain_name in self.logit_offsets:
+                logit = logit + self.logit_offsets[domain_name][self.subject_idx][:, token_ids]
+            if self.score_transform == "softmax":
+                logit = torch.exp(logit.float() - self.logsumexp[domain_name].unsqueeze(1))
+            return logit.detach().cpu().numpy()
+
+
+def token_blocks(predicted_tokens, size=64):
+    """[(domain, [token_id, ...])]: blocks of up to `size` tokens of one domain, in the order of predicted_tokens."""
+    blocks = []
+    for k in range(0, len(predicted_tokens), size):
+        chunk = predicted_tokens[k:k + size]
+        for dname in dict.fromkeys(d for d, _ in chunk):
+            blocks.append((dname, [tid for d, tid in chunk if d == dname]))
+    return blocks
+
+
 # ═══════════════════════════════════════════════════════════════════════════════
 #  Main evaluation function
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -372,15 +582,45 @@ def _forward_pass_embeddings_and_tokens(model, test_loader, device, block_size, 
             del h
             gc.collect()
 
-    all_output_embeddings = torch.cat(all_output_embeddings, dim=0)  # [N_subj, T, n_embd]
-    tokens_df = pd.concat(all_tokens_dfs, ignore_index=True)
+    return _assemble_forward_outputs(all_output_embeddings, all_tokens_dfs,
+                                     all_offsets if offsets_fn is not None else None, block_size)
+
+
+def _assemble_forward_outputs(embeddings, tokens_dfs, offsets, block_size):
+    """(embeddings [N_subj, T, n_embd], tokens_df, logit_offsets) from the per-batch outputs of the forward
+    pass. tokens_df has one row per position: global_idx = subject_idx * block_size + position, with the sex
+    and age-bin columns. offsets: {domain: [per-batch tensors]} or None."""
+    all_output_embeddings = torch.cat(embeddings, dim=0)  # [N_subj, T, n_embd]
+    tokens_df = pd.concat(tokens_dfs, ignore_index=True)
     tokens_df = tokens_df.reset_index().rename(columns={"index": "global_idx"})
     tokens_df["subject_idx"] = tokens_df.global_idx // block_size
     tokens_df = add_sex_column(tokens_df)
     tokens_df = add_age_bin(tokens_df)
 
-    logit_offsets = {d: torch.cat(v, dim=0) for d, v in all_offsets.items()} if offsets_fn is not None else None
+    logit_offsets = {d: torch.cat(v, dim=0) for d, v in offsets.items()} if offsets is not None else None
     return all_output_embeddings, tokens_df, logit_offsets
+
+
+def load_forward_cache(cache_dir, block_size):
+    """The outputs of `_forward_pass_embeddings_and_tokens` from its cache (batch_*.pt of a complete forward
+    pass, e.g. kept with compute_aucs_unified.py --keep_cache), on CPU, without the model or the data."""
+    parts = sorted(Path(cache_dir).glob("batch_*.pt"))
+    if not parts:
+        raise FileNotFoundError(f"No batch_*.pt in {cache_dir}")
+    embeddings, tokens_dfs, offsets, batch_offset = [], [], defaultdict(list), 0
+    has_offsets = False
+    for part in parts:
+        cached = torch.load(part, map_location="cpu", weights_only=False)
+        embeddings.append(cached["h"])
+        df = cached["tokens_df"].copy()
+        df["subject_idx"] += batch_offset
+        batch_offset += cached["h"].shape[0]
+        tokens_dfs.append(df)
+        if cached["offsets"] is not None:
+            has_offsets = True
+            for dname, off in cached["offsets"].items():
+                offsets[dname].append(off)
+    return _assemble_forward_outputs(embeddings, tokens_dfs, offsets if has_offsets else None, block_size)
 
 
 def _token_logits(model, all_output_embeddings, logit_offsets, domain_name, token_id):
@@ -471,17 +711,6 @@ def evaluate_aucs(
     )
 
     # ── 2. Build case/control indices ─────────────────────────────────
-    print("Building case/control indices...")
-    if washout_days > 0:
-        tokens_df = add_washout_previous(tokens_df, washout_days)
-
-    # Precompute age masks
-    age_masks = {}
-    for (a0, a1) in AGE_RANGES:
-        age_masks[(a0, a1)] = tokens_df.age.between(
-            a0 * DAYS_PER_YEAR, a1 * DAYS_PER_YEAR, inclusive="right"
-        ).to_numpy()
-
     # List all predicted (domain, token_id) pairs
     predicted_tokens = [
         (dname, tid)
@@ -495,125 +724,31 @@ def evaluate_aucs(
             raise ValueError(f"tokens not among the model's predicted tokens: {sorted(unknown)}")
         predicted_tokens = [t for t in predicted_tokens if t in requested]
 
-    # Group tokens by sex and disease
-    by_disease_dfs = {}
-    case_subjects = dict(female={}, male={})
-    ctrl_subjects = dict(female={}, male={})
-
-    for sex, sex_id in SEX_TOKENS.items():
-        tokens_sex = tokens_df.query("sex == @sex_id")
-        _by_disease = dict(list(tokens_sex.groupby(["domain", "token_id"])))
-        by_disease_dfs[sex_id] = _by_disease
-
-        unique_subjects = tokens_sex.subject_id.unique()
-
-        for (domain_name, token_id) in predicted_tokens:
-            if (domain_name, token_id) not in _by_disease:
-                continue
-            case_subjects[sex][domain_name, token_id] = _by_disease[(domain_name, token_id)].subject_id
-            cases_ids = set(case_subjects[sex][(domain_name, token_id)])
-            ctrl_subjects[sex][(domain_name, token_id)] = unique_subjects[
-                ~pd.Series(unique_subjects).isin(cases_ids)
-            ]
-
-    # Precompute arrays for parallel extraction
-    all_sids = {
-        sex_id: tokens_df.loc[tokens_df.sex == sex_id, "subject_id"].unique()
-        for sex_id in SEX_TOKENS.values()
-    }
-
-    tok_subj = tokens_df["subject_id"].to_numpy()
-    tok_sex = tokens_df["sex"].to_numpy()
-    tok_gidx = tokens_df["global_idx"].to_numpy()
-
-    # (case index, age used for the age bin) per disease; the case is scored at index - case_offset
-    disease_idx, case_offset = case_scoring_arrays(by_disease_dfs, washout_days)
-
-    del by_disease_dfs, tokens_df
-
-    # Parallel extraction
-    print("Extracting case/control indices...")
-    tasks = [
-        (sex, sex_id, a0, a1)
-        for sex, sex_id in SEX_TOKENS.items()
-        for (a0, a1) in AGE_RANGES
-    ]
-
-    _cc_args = (
-        (sex, sex_id, a0, a1,
-         all_sids, tok_subj, tok_sex, tok_gidx,
-         age_masks[(a0, a1)],
-         ctrl_subjects[sex],
-         disease_idx[sex_id])
-        for sex, sex_id, a0, a1 in tqdm(tasks, desc="Case/ctrl indices")
-    )
-    if n_jobs == 1:
-        results = [extract_case_ctrl_for_sex_age(*a) for a in _cc_args]
-    else:
-        results = Parallel(n_jobs=n_jobs, backend="threading")(
-            delayed(extract_case_ctrl_for_sex_age)(*a) for a in _cc_args
-        )
-
-    ctrl_indices, case_indices = {}, {}
-    for local_ctrl, local_case in results:
-        ctrl_indices.update(local_ctrl)
-        case_indices.update(local_case)
-    del results
-
-    # Build lookup
-    case_indices_df = pd.Series(case_indices).to_frame()
-    case_indices_df = case_indices_df.loc[case_indices_df.apply(lambda x: len(x[0]) > 0, axis=1)]
-
-    ctrl_indices_df = pd.Series(ctrl_indices).to_frame()
-
-    case_ctrl_df = (
-        case_indices_df
-        .merge(ctrl_indices_df, left_index=True, right_index=True)
-        .reset_index()
-        .rename({"0_x": "cases", "0_y": "controls"}, axis=1)
-    )
-
-    case_ctrl_lookup = defaultdict(dict)
-    for row in case_ctrl_df.itertuples(index=False):
-        case_ctrl_lookup[(row.level_2, row.level_3)][
-            (row.level_0, row.level_1)
-        ] = (row.cases, row.controls.astype(int))
-
-    del case_ctrl_df, case_indices, ctrl_indices
+    case_ctrl_lookup, case_offset = case_control_lookup(tokens_df, predicted_tokens, washout_days, n_jobs)
+    del tokens_df
     gc.collect()
 
     # ── 3. Compute AUCs ──────────────────────────────────────────────
     print("Computing AUCs...")
 
-    domain_logsumexp = {}
-    if score_transform == "softmax":
-        print("Precomputing per-domain softmax normalizers...")
-        for dname in tqdm(model.predicted_domains, desc="Softmax normalizers"):
-            domain_logsumexp[dname] = _domain_softmax_logsumexp(
-                all_output_embeddings, model.embed._get_domain_weight(dname),
-                logit_offset=None if logit_offsets is None else logit_offsets.get(dname),
-            )
+    positions, compact = score_positions(case_ctrl_lookup, block_size, case_offset)
+    print(f"Scores needed at {len(positions):,} of {all_output_embeddings.shape[0] * block_size:,} positions")
+    scoring = ScoringInputs(model, all_output_embeddings, positions, block_size, logit_offsets, score_transform)
+    del all_output_embeddings
+    gc.collect()
+    blocks = token_blocks(predicted_tokens)
 
-    def _score(domain_name, token_id):
-        logit = _token_logits(model, all_output_embeddings, logit_offsets, domain_name, token_id)
-        if score_transform == "softmax":
-            return torch.exp(logit.float() - domain_logsumexp[domain_name]).detach().cpu().numpy()
-        return logit.detach().cpu().numpy()
-
-    _auc_args = (
-        (
-            _score(domain_name, token_id),
-            (domain_name, token_id),
-            case_ctrl_lookup.get((domain_name, token_id), {}),
-        )
-        for domain_name, token_id in tqdm(predicted_tokens, desc="AUC computation")
-    )
-    if n_jobs == 1:
-        results = [process_disease(*a, block_size=block_size, case_offset=case_offset) for a in _auc_args]
-    else:
-        results = Parallel(n_jobs=n_jobs, backend="threading")(
-            delayed(process_disease)(*a, block_size=block_size, case_offset=case_offset) for a in _auc_args
-        )
+    # DeLong and Mann-Whitney per disease x sex x age bin are mostly Python + small numpy calls: threads
+    # do not run them in parallel (GIL), processes do. One process pool for all the blocks.
+    results = []
+    with tqdm(total=len(predicted_tokens), desc="AUC computation") as bar, \
+            Parallel(n_jobs=n_jobs, backend="loky" if n_jobs != 1 else "sequential") as pool:
+        for domain_name, token_ids in blocks:
+            scores = scoring.scores(domain_name, token_ids)
+            results += pool(
+                delayed(process_disease_scores)(scores[:, j], (domain_name, tid), compact.get((domain_name, tid), {}))
+                for j, tid in enumerate(token_ids))
+            bar.update(len(token_ids))
 
     # ── 4. Assemble results ──────────────────────────────────────────
     auc_data = [row for sublist in results for row in sublist]
