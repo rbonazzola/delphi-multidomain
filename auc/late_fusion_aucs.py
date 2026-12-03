@@ -78,7 +78,7 @@ def evaluate_aucs_late_fusion(
     logger : MLFlowLogger; if provided, saves results as artifact.
     output_file : artifact filename.
     washout_days : where a case is scored, as in auc.aucs.evaluate_aucs: the last token at least
-        washout_days before the diagnosis token (default DEFAULT_WASHOUT_DAYS = 90); 0: the
+        washout_days before the diagnosis token (default DEFAULT_WASHOUT_DAYS = 180); 0: the
         token right before it.
     """
     if not washout_days >= 0:

@@ -382,28 +382,34 @@ def main(args):
             focus_token_ids = _load_focus_token_ids(args.focus_list, disease_meta)
             log.info("Focus diseases: %d token IDs from %s", len(focus_token_ids), args.focus_list)
 
-        # Rebuild test loader with fixed block_size for AUC index arithmetic
-        auc_collate = copy.copy(lf_loaders["test"].collate_fn)
-        auc_collate.delphi_collate.block_size = args.eval_block_size
-        auc_loader = DataLoader(
-            lf_loaders["test"].dataset,
-            batch_size=args.eval_batch_size,
-            shuffle=False,
-            num_workers=args.num_workers,
-            pin_memory=True,
-            collate_fn=auc_collate,
-        )
+        from auc.aucs import auc_filename
 
-        auc_df = evaluate_aucs_late_fusion(
-            model=model,
-            test_loader=auc_loader,
-            focus_token_ids=focus_token_ids,
-            block_size=args.eval_block_size,
-            n_jobs=8,
-            logger=mlf,
-            output_file="aucs_autoimmune.csv" if args.focus_list else "aucs.csv",
-        )
-        log.info("AUC summary:\n%s", auc_df.groupby("domain")["auc_delong"].describe().to_string())
+        mlf.log_params({"washout_days": args.washout_days})
+        for split in ("val", "test"):
+            # Rebuild the loader with a fixed block_size for AUC index arithmetic
+            auc_collate = copy.copy(lf_loaders[split].collate_fn)
+            auc_collate.delphi_collate.block_size = args.eval_block_size
+            auc_loader = DataLoader(
+                lf_loaders[split].dataset,
+                batch_size=args.eval_batch_size,
+                shuffle=False,
+                num_workers=args.num_workers,
+                pin_memory=True,
+                collate_fn=auc_collate,
+            )
+            auc_df = evaluate_aucs_late_fusion(
+                model=model,
+                test_loader=auc_loader,
+                focus_token_ids=focus_token_ids,
+                block_size=args.eval_block_size,
+                n_jobs=8,
+                logger=mlf,
+                output_file=auc_filename(split, args.washout_days,
+                                         suffix="_autoimmune" if args.focus_list else ""),
+                washout_days=args.washout_days,
+            )
+            log.info("%s AUC summary:\n%s", split,
+                     auc_df.groupby("domain")["auc_delong"].describe().to_string())
 
     mlf.end()
     log.info("Done. Best val CE loss: %.4f", best_val_loss)
@@ -485,7 +491,11 @@ def parse_args():
     # AUC
     p.add_argument(
         "--compute_aucs", "--compute-aucs", action="store_true",
-        help="Compute AUCs on the test set after training",
+        help="Compute AUCs on the val and test sets after training",
+    )
+    p.add_argument(
+        "--washout_days", "--washout-days", type=float, default=180.0,
+        help="With --compute_aucs: score each case at the last token at least this many days before the diagnosis (cases without one are dropped). The value goes in the AUC file names, e.g. aucs_washout180d.csv / aucs_val_washout180d.csv. Default: %(default)g. See auc/aucs.py:evaluate_aucs",
     )
     p.add_argument(
         "--focus_list", "--focus-list", default=None,

@@ -279,6 +279,8 @@ def get_cli_args():
     parser.add_argument("--min_epochs", "--min-epochs", dest="min_epochs", default=0,    type=int)
     parser.add_argument("--patience",                                       default=20,   type=int)
     parser.add_argument("--compute_aucs", "--compute-aucs", "--aucs", "--auc", dest="compute_aucs", default=False, action="store_true")
+    parser.add_argument("--washout_days", "--washout-days", dest="washout_days", default=180.0, type=float,
+                        help="With --compute_aucs: score each case at the last token at least this many days before the diagnosis (cases without one are dropped). The value goes in the AUC file names, e.g. aucs_washout180d.csv / aucs_val_washout180d.csv. Default: %(default)g. See auc/aucs.py:evaluate_aucs")
     parser.add_argument("--eval_batch_size", "--eval-batch-size", dest="eval_batch_size", default=512, type=int,
                         help="Batch size for validation and AUC evaluation (default: 512)")
     parser.add_argument("--log_loss_per_disease", "--log-loss-per-disease", dest="log_loss_per_disease",
@@ -706,6 +708,7 @@ if __name__ == "__main__":
             "attention_scheme_alias": attention_scheme_alias,
             "arch": args.arch,
             "trim_multiple": args.trim_multiple,
+            "washout_days": args.washout_days if args.compute_aucs else None,
             "domain_list": ",".join(domains),
             "token_loss_alpha": args.token_loss_alpha,
             "token_loss_alpha_schedule": args.token_loss_alpha_schedule,
@@ -831,7 +834,7 @@ if __name__ == "__main__":
     
     if args.compute_aucs:
 
-        from auc.aucs import evaluate_aucs, compute_freqbin_consensus
+        from auc.aucs import auc_filename, evaluate_aucs, compute_freqbin_consensus
         import copy
         model.eval()
 
@@ -862,10 +865,10 @@ if __name__ == "__main__":
         }
         del dataloaders
 
-        # "aucs.csv" kept as the test filename for backward compatibility with
-        # existing consumers (e.g. mlflow-utils/check_missing_artifact.py).
-        auc_filenames = {"test": "aucs.csv", "val": "aucs_val.csv"}
-        freqbin_filenames = {"test": "freqbin20.csv", "val": "freqbin20_val.csv"}
+        # The washout is in the file names (aucs_washout180d.csv, aucs_val_washout180d.csv, ...),
+        # so these never overwrite the older aucs.csv / aucs_val.csv (90-day or no washout).
+        auc_filenames = {s: auc_filename(s, args.washout_days) for s in ("test", "val")}
+        freqbin_filenames = {s: auc_filename(s, args.washout_days, kind="freqbin20") for s in ("test", "val")}
         auc_dfs = {}
         for split, loader in eval_loaders.items():
             auc_dfs[split] = evaluate_aucs(
@@ -876,6 +879,7 @@ if __name__ == "__main__":
                 n_jobs=8,
                 logger=logger,
                 output_file=auc_filenames[split],
+                washout_days=args.washout_days,
             )
             logging.info("%s AUCs:\n%s", split, pformat(auc_dfs[split], sort_dicts=False))
 
