@@ -417,12 +417,33 @@ class MaskedSelfAttention(nn.Module):
         self.n_head = config.n_head
         self.n_embd = config.n_embd
 
-    def forward(self, x, attn_mask=None):
+    def forward(self, x, attn_mask=None, need_weights: bool = False):
+        """attn_mask: [B, n_head or 1, T, T], nonzero/True = can attend.
+
+        need_weights=False: fused F.scaled_dot_product_attention; returns (y, None).
+        need_weights=True: explicit softmax(QK^T)V; returns (y, att) with att [B, n_head, T, T].
+        Both need at least one allowed key per row (the mask builders add a self-attention
+        fallback); a row with none gives NaN either way.
+        """
         B, T, C = x.size()
         q, k, v = self.c_attn(x).split(self.n_embd, dim=2)
         k = k.view(B, T, self.n_head, C // self.n_head).transpose(1, 2)
         q = q.view(B, T, self.n_head, C // self.n_head).transpose(1, 2)
         v = v.view(B, T, self.n_head, C // self.n_head).transpose(1, 2)
+
+        if not need_weights:
+            if attn_mask is not None:
+                if attn_mask.dtype != torch.bool:
+                    attn_mask = attn_mask != 0
+                if attn_mask.size(1) > 1 and attn_mask.stride(1) == 0:
+                    attn_mask = attn_mask[:, :1]          # same mask for all heads: broadcast
+            y = F.scaled_dot_product_attention(
+                q, k, v, attn_mask=attn_mask,
+                dropout_p=self.attn_dropout.p if self.training else 0.0,
+            )
+            y = y.transpose(1, 2).contiguous().view(B, T, C)
+            y = self.resid_dropout(self.c_proj(y))
+            return y, None
 
         hs = k.size(-1)
         att = (q @ k.transpose(-2, -1)) * (1.0 / math.sqrt(hs))
@@ -460,8 +481,8 @@ class Block(nn.Module):
         self.ln_2 = LayerNorm(config.n_embd, bias=config.bias)
         self.mlp = MLP(config)
 
-    def forward(self, x, attn_mask):
-        y, att = self.attn(self.ln_1(x), attn_mask)
+    def forward(self, x, attn_mask, need_weights: bool = False):
+        y, att = self.attn(self.ln_1(x), attn_mask, need_weights=need_weights)
         x = x + y
         x = x + self.mlp(self.ln_2(x))
         return x, att
@@ -650,7 +671,7 @@ class Delphi(nn.Module):
     def build_attn_mask(self, batch):
         """
         Build attention mask from a DelphiBatch.
-        Returns [n_layer, B, n_head, T, T].
+        Returns [n_layer, B, n_head, T, T] bool (True = can attend).
 
         Layer i uses self._attention_schemes[i]. Each distinct scheme is built once
         (attn_mask_builder[0][i]; all heads share it). With one scheme for all layers,
@@ -665,14 +686,14 @@ class Delphi(nn.Module):
                     batch.domain_ids, batch.global_token_ids, batch.ages
                 )
         if len(masks) == 1:
-            single_mask = next(iter(masks.values()))                 # [B, T, T]
+            single_mask = next(iter(masks.values())).bool()          # [B, T, T]
             return (
                 single_mask
                 .unsqueeze(1).unsqueeze(1)
                 .expand(-1, n_layer, n_head, -1, -1)
                 .permute(1, 0, 2, 3, 4)
             )
-        per_layer = torch.stack([masks[s] for s in self._attention_schemes])   # [n_layer, B, T, T]
+        per_layer = torch.stack([masks[s] for s in self._attention_schemes]).bool()   # [n_layer, B, T, T]
         return per_layer.unsqueeze(2).expand(-1, -1, n_head, -1, -1)
 
     # ── Forward ───────────────────────────────────────────────────────────
@@ -725,7 +746,7 @@ class Delphi(nn.Module):
         h = emb
         att_list = []
         for i, block in enumerate(self.transformer.h):
-            h, att = block(h, attn_mask=attn_mask[i])
+            h, att = block(h, attn_mask=attn_mask[i], need_weights=return_attention)
             att_list.append(att)
 
         h = self.transformer.ln_f(h)                      # [B, T, n_embd]

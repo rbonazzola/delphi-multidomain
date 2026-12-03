@@ -430,7 +430,7 @@ class DelphiMultiStream(nn.Module):
         # 5. Causal trunk (full global policy) — cross-stream mixing happens here
         att_list = []
         for block in self.trunk:
-            h, att = block(h, mask_trunk)
+            h, att = block(h, mask_trunk, need_weights=return_attention)
             if return_attention:
                 att_list.append(att)
 
