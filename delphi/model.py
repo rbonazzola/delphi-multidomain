@@ -198,6 +198,29 @@ class AttentionMaskBuilder(nn.Module):
         self.domain2id = domain2id
         self.group_to_ints = group_to_ints or {}
 
+        # One lookup table per rule: rule_lut[k][domain_id] = True if the domain is in rule k.
+        # Non-persistent buffer: follows .to(device), not in state_dict (old checkpoints load as before).
+        # An unknown domain name raises KeyError in build(), as before, not here.
+        n_ids = max(list(domain2id.values()) + [i for ids in self.group_to_ints.values() for i in ids]) + 1
+        self._rules = []            # [(type, mask_ties)], same order as rule_lut rows
+        self._unknown = None        # first unknown domain name, raised in build()
+        luts = []
+        for dom_names, cfg in self.scheme.items():
+            lut = torch.zeros(n_ids, dtype=torch.bool)
+            if dom_names == ("all",):
+                lut[list(domain2id.values())] = True
+            else:
+                for d in dom_names:
+                    if d in self.group_to_ints:
+                        lut[self.group_to_ints[d]] = True
+                    elif d in domain2id:
+                        lut[domain2id[d]] = True
+                    elif self._unknown is None:
+                        self._unknown = d
+            luts.append(lut)
+            self._rules.append((cfg["type"], cfg.get("mask_ties", False)))
+        self.register_buffer("rule_lut", torch.stack(luts), persistent=False)   # [n_rules, n_ids]
+
     @staticmethod
     def _split_top_level(s: str, sep: str = ","):
         parts, buf, depth_brack, depth_paren = [], "", 0, 0
@@ -240,6 +263,43 @@ class AttentionMaskBuilder(nn.Module):
         return scheme
 
     def build(self, domains: torch.Tensor, local_token_ids: torch.Tensor, ages: torch.Tensor):
+        """[B, T, T] int mask, 1 = row token can attend to column token.
+
+        Elementwise only (no boolean indexing or nonzero): no host-device sync, and no
+        data-dependent shapes, so torch.compile does not recompile on every batch.
+        Gives the same mask as build_reference.
+        """
+        if self._unknown is not None:
+            raise KeyError(self._unknown)
+        B, L = ages.shape
+        lut = self.rule_lut if self.rule_lut.device == domains.device else self.rule_lut.to(domains.device)
+        age_row = ages.unsqueeze(2)
+        age_col = ages.unsqueeze(1)
+
+        mask = torch.zeros(B, L, L, dtype=torch.bool, device=ages.device)
+        for k, (rule_type, mask_ties) in enumerate(self._rules):
+            dom_mask  = lut[k][domains]                                   # [B, T]
+            pair_mask = dom_mask.unsqueeze(2) & dom_mask.unsqueeze(1)     # [B, T, T]
+            if rule_type == "bidirectional":
+                mask |= pair_mask
+            elif rule_type == "causal":
+                mask |= pair_mask & ((age_row > age_col) if mask_ties else (age_row >= age_col))
+            else:
+                raise ValueError(f"Unknown attention type: {rule_type}")
+
+        # Padding (age < 0) neither attends nor is attended to.
+        is_padding = ages < 0.0
+        mask &= ~(is_padding.unsqueeze(2) | is_padding.unsqueeze(1))
+
+        # Fallback self-attention to avoid NaNs in rows with no target.
+        needs_fallback = ~mask.any(dim=-1)                                # [B, T]
+        eye = torch.eye(L, dtype=torch.bool, device=ages.device)
+        mask |= needs_fallback.unsqueeze(2) & eye
+
+        return mask.int()
+
+    def build_reference(self, domains: torch.Tensor, local_token_ids: torch.Tensor, ages: torch.Tensor):
+        """Previous implementation of build (boolean indexing, nonzero). Kept for tests."""
         B, L = ages.shape
         dd = {'device': ages.device}
         mask = torch.zeros(B, L, L, **dd)
