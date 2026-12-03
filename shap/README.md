@@ -226,3 +226,116 @@ Both `shap_gen_allele_pairs.sh` and `shap_submit_allele_pairs.sh` (at repo root)
 | `MAX_SUBJECTS` | 30000 | Max cases to include a disease |
 | `SUBJECTS` | `genetic_white_ids.txt` | Subject list for ancestry filtering |
 | `EXPERIMENT_ID` | 263078128312970150 | MLflow experiment |
+
+---
+
+## Source → disease attribution (`disease_shap.py`)
+
+Permutation SHAP: how much each earlier token (a disease, death, or an HLA allele) contributes to
+the model's predicted logit of each later disease/death event of the same subject.
+
+```
+shap_values[s, t] = Shapley value of source token s on the logit of target token t
+                    (only where age[s] < age[t]; 0 elsewhere)
+```
+
+- **Targets:** the diseases/death the subject actually had (restrict with `--target_disease_ids`).
+  Each target's logit is read at the last context token *before* the target's age, i.e. the
+  prediction just before onset. It is a case-only analysis: subjects without the target disease
+  do not contribute to it. One subject gives many (source, target) pairs, which are not
+  independent: aggregate per subject before testing.
+- **Sources:** `--source_domain diseases_death` (default) or `hla_alleles`. With diseases, restrict
+  the permuted sources with `--source_token_ids` (other tokens stay as fixed context); fewer
+  sources is the strongest way to cut the cost.
+- **Removing a source** removes the token from the sequence; all non-source tokens stay.
+- The original Delphi paper (legacy code, `shap` library PartitionExplainer) explained only the
+  **last** position, for all diseases at once; this script explains every target occurrence.
+
+### Run
+
+```bash
+# One MLflow run, its checkpoint's test split
+python shap/disease_shap.py --run_id RUN_ID
+
+# HLA alleles -> some diseases
+python shap/disease_shap.py --run_id RUN_ID --source_domain hla_alleles \
+    --target_disease_ids E10 K90 L40
+
+# Without MLflow, from an exported .pt
+python shap/disease_shap.py --ckpt <run_dir>/artifacts/checkpoints/best_model.pt \
+    --subjects ids.txt --tokens_dir /path/to/tokens --output_dir shap_out
+```
+
+| Option | Description |
+|--------|-------------|
+| `--run_id` / `--ckpt` / `--experiment_id` | Model source (`--experiment_id`: all FINISHED runs, filter with `--test_fold`) |
+| `--subjects PATH` | Subject IDs to use instead of the checkpoint's test split |
+| `--n_permutations INT` | Permutations per subject (default 200). Cost is linear in it; Monte Carlo error ∝ 1/√n |
+| `--batch_size INT` | Coalitions (sequences) per model call (default 1024). Lower it if the GPU runs out of memory |
+| `--n_partitions N --partition_idx i` | Process part `i` (0-based) of the sorted subject list split in `N` parts |
+| `--output_dir DIR` | Default `shap/output_disease_shap/` |
+| `--dry_run` | Print what would run |
+
+### Parallel run (cluster)
+
+```bash
+# 1. TSV with one row per (run with the same config as RUN_ID, all folds) x partition
+python shap/disease_shap.py --generate_submission RUN_ID --n_partitions 200 \
+    --tsv_output shap/params/dshap_RUN.tsv
+
+# 2. Submit (CPU: many jobs in parallel; see "Cost" for GPU)
+source ~/repos/codon_helpers/slurm_functions.sh
+sarray_params shap/disease_shap.py shap/params/dshap_RUN.tsv \
+    --output_dir shap/output_disease_shap/<name> \
+    --time=3:00:00 --mem=16G --cpus=2
+
+# 3. Merge the parts into one pkl per run
+python shap/merge_disease_shap.py --input_dir shap/output_disease_shap/<name> [--delete_parts]
+```
+
+- Fixed arguments (`--source_domain`, `--target_disease_ids`, ...) go after the TSV, not in it.
+  They must not contain commas (`sarray_params` truncates them).
+- The command printed by `--generate_submission` has no GPU request; add `--gpus=1` for GPU.
+- Partition files: `{run_id}[_src-…][_tgt-…]_part{i:04d}of{N}.pkl`. `merge_disease_shap.py` does
+  **not** warn if the *last* partitions are missing: check that all `N` files exist before merging.
+
+### Output
+
+```python
+{"run_id": str, "n_permutations": int, "source_domain": str,
+ "records": [{"subject_id": int,
+              "src_token_ids", "src_domain_ids", "src_ages",   # (S,)
+              "tgt_token_ids", "tgt_domain_ids", "tgt_ages",   # (T,)
+              "shap_values": np.ndarray (S, T)}, ...]}         # ages in days
+```
+
+### Cost (measured 2026-12-03)
+
+Run `dd2d1f79` (Delphi 12 layers, 6 heads, n_embd 240), 200 permutations, all targets,
+diseases/death as sources:
+
+| | s/subject (mean) | median | full test split (97k subjects) |
+|---|---|---|---|
+| 1× A100 | 0.043 | 0.008 | ~1.2 GPU-h |
+| CPU, 2 cores | 6.1 | 0.7 | ~165 job-h (200 partitions ≈ 50 min each) |
+
+- Cost per subject ≈ (number of distinct coalitions) × forward pass, i.e. grows with the number
+  of sources S (up to (S+1) × n_permutations). The distribution has a long tail: a few subjects
+  with 50–100 sources take most of the time, so partitions vary in duration. Give `--time` a margin.
+- Subjects with no (source, target) pair with age[s] < age[t] are skipped at no cost.
+- CPU vs GPU: one GPU is ~140× faster per subject, but only ≤16 GPUs run at once per GTL; hundreds
+  of CPU jobs can run together.
+- `torch.compile` was tested and gives no gain here (−5–8 % at fixed shapes, 15–70 s warm-up for
+  each new shape, and shapes change with every subject). Padding to fixed lengths only adds work.
+
+### Implementation notes
+
+- `compute_subject_shap_fast` (default) builds all coalitions of a subject at once as masks,
+  evaluates each distinct coalition once (the empty and full sets, and most small/large sets,
+  repeat across permutations), packs the kept tokens of each row to the front and trims to the
+  longest row, and evaluates several permutation steps per model call.
+- `compute_subject_shap` is the reference implementation (one coalition at a time). With the same
+  random seed both give the same φ (max difference 1e-5 on CPU, ~1e-3 on GPU, from float rounding).
+- Verified on a single-trunk Delphi run with diseases/death as sources. **Not yet verified** for
+  `DelphiMultiStream` runs, `--source_domain hla_alleles`, or models with continuous domains
+  (`genetic_pcs`): compare against `compute_subject_shap` on a few subjects before a large run.
