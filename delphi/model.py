@@ -591,17 +591,29 @@ class Delphi(nn.Module):
         """
         Build attention mask from a DelphiBatch.
         Returns [n_layer, B, n_head, T, T].
+
+        Layer i uses self._attention_schemes[i]. Each distinct scheme is built once
+        (attn_mask_builder[0][i]; all heads share it). With one scheme for all layers,
+        the result is an expanded view of a single [B, T, T] mask.
         """
-        single_mask = self.transformer.attn_mask_builder[0][0].build(
-            batch.domain_ids, batch.global_token_ids, batch.ages
-        )
-        attn_mask = (
-            single_mask
-            .unsqueeze(1).unsqueeze(1)
-            .expand(-1, self.config.n_layer, self.config.n_head, -1, -1)
-            .permute(1, 0, 2, 3, 4)
-        )
-        return attn_mask
+        n_layer, n_head = self.config.n_layer, self.config.n_head
+        builders = self.transformer.attn_mask_builder[0]
+        masks: Dict[str, torch.Tensor] = {}
+        for i, scheme in enumerate(self._attention_schemes):
+            if scheme not in masks:
+                masks[scheme] = builders[i].build(
+                    batch.domain_ids, batch.global_token_ids, batch.ages
+                )
+        if len(masks) == 1:
+            single_mask = next(iter(masks.values()))                 # [B, T, T]
+            return (
+                single_mask
+                .unsqueeze(1).unsqueeze(1)
+                .expand(-1, n_layer, n_head, -1, -1)
+                .permute(1, 0, 2, 3, 4)
+            )
+        per_layer = torch.stack([masks[s] for s in self._attention_schemes])   # [n_layer, B, T, T]
+        return per_layer.unsqueeze(2).expand(-1, -1, n_head, -1, -1)
 
     # ── Forward ───────────────────────────────────────────────────────────
 
