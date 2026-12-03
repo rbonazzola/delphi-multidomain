@@ -388,16 +388,10 @@ def compute_subject_shap_fast(
     rows_per_call: int,
     padding_domain_id: int,
     padding_global_id: int,
-    pad_multiple: int = 1,
 ) -> np.ndarray:
     """Vectorized compute_subject_shap. All (S+1) * n_permutations coalitions are made at once
     as masks: a source outside the coalition becomes padding (age, domain and token) in place.
-    The rows are evaluated in chunks of rows_per_call, across steps.
-
-    pad_multiple > 1 (for torch.compile): the sequence length of each chunk is rounded up to a
-    multiple of pad_multiple, and the number of rows up to a power of 2 (64 .. rows_per_call),
-    so that the model sees few distinct shapes. The extra rows repeat a real coalition and their
-    logits are dropped."""
+    The rows are evaluated in chunks of rows_per_call, across steps."""
     S   = len(src_positions)
     T_d = len(target_ages)
     if S == 0 or T_d == 0:
@@ -432,37 +426,28 @@ def compute_subject_shap_fast(
     for start in range(0, R, rows_per_call):
         inc = uniq[start : start + rows_per_call]                       # [b, S]
         b   = inc.shape[0]
-        if pad_multiple > 1:
-            b_pad = min(rows_per_call, max(64, 1 << (b - 1).bit_length()))
-            if b_pad > b:
-                inc = torch.cat([inc, inc[:1].expand(b_pad - b, -1)])
-        n_rows = inc.shape[0]
         # keep[r, t]: token t is in row r (all non-source tokens + the coalition's sources).
-        keep = torch.ones(n_rows, T_full, dtype=torch.bool, device=DEVICE)
+        keep = torch.ones(b, T_full, dtype=torch.bool, device=DEVICE)
         keep[:, cols] = inc
         # Compact: kept tokens first (stable, so their order is kept), cut to the longest row.
         # Rows are sorted by coalition size, so the rows of one chunk have similar lengths.
-        n_keep = keep.sum(1)                                            # [n_rows]
+        n_keep = keep.sum(1)                                            # [b]
         L      = int(n_keep.max())
-        if pad_multiple > 1:
-            L = -(-L // pad_multiple) * pad_multiple
-        idx    = torch.argsort((~keep).to(torch.int8), dim=1, stable=True)[:, :L]   # [n_rows, min(L, T_full)]
-        if idx.shape[1] < L:                                            # L rounded past T_full
-            idx = torch.nn.functional.pad(idx, (0, L - idx.shape[1]))   # extra columns become filler below
-        filler = torch.arange(L, device=DEVICE)[None] >= n_keep[:, None]           # [n_rows, L]
-        g = g0.expand(n_rows, -1).gather(1, idx).masked_fill(filler, padding_global_id)
-        d = d0.expand(n_rows, -1).gather(1, idx).masked_fill(filler, padding_domain_id)
-        a = a0.expand(n_rows, -1).gather(1, idx).masked_fill(filler, PADDING_AGE)
+        idx    = torch.argsort((~keep).to(torch.int8), dim=1, stable=True)[:, :L]   # [b, L]
+        filler = torch.arange(L, device=DEVICE)[None] >= n_keep[:, None]           # [b, L]
+        g = g0.expand(b, -1).gather(1, idx).masked_fill(filler, padding_global_id)
+        d = d0.expand(b, -1).gather(1, idx).masked_fill(filler, padding_domain_id)
+        a = a0.expand(b, -1).gather(1, idx).masked_fill(filler, PADDING_AGE)
         # Continuous tokens are never sources, so they are always kept: new position = rank among kept.
-        new_pos = keep.long().cumsum(1) - 1                             # [n_rows, T_full]
+        new_pos = keep.long().cumsum(1) - 1                             # [b, T_full]
         batch = DelphiBatch(
             global_token_ids=g, domain_ids=d, ages=a,
-            subject_ids=base.subject_ids.expand(n_rows),
-            continuous_data={k: v.expand(n_rows, -1) for k, v in base.continuous_data.items()},
-            continuous_positions={k: new_pos.gather(1, v.expand(n_rows, -1)).clamp(min=0)
+            subject_ids=base.subject_ids.expand(b),
+            continuous_data={k: v.expand(b, -1) for k, v in base.continuous_data.items()},
+            continuous_positions={k: new_pos.gather(1, v.expand(b, -1)).clamp(min=0)
                                   for k, v in base.continuous_positions.items()},
         )
-        logits[start : start + b] = _eval_logits_vec(model, batch, target_weights, target_ages)[:b]
+        logits[start : start + b] = _eval_logits_vec(model, batch, target_weights, target_ages)
 
     L      = logits[row_of].view(S + 1, P, T_d)
     marg   = (L[1:] - L[:-1]).reshape(-1, T_d)                          # row (k-1)*P + p: step k adds perms[p, k-1]
@@ -523,18 +508,11 @@ def process_run(
     source_domain: str = "diseases_death",
     target_disease_ids: Optional[set] = None,
     source_disease_ids: Optional[set] = None,
-    pad_multiple: int = 1,
-    compile_model: bool = False,
 ) -> None:
     logger.info(f"Loading model  run_id={run_id[:12]}  partition={partition_idx}/{n_partitions}  source={source_domain}")
     tokens_dir = Path(tokens_dir) if tokens_dir is not None else DELPHI_DIR / "data" / "transforms" / "tokens"
     model, domain_cfg, test_ids = load_model(run_id, ckpt_path, tokens_dir)
     model = model.to(DEVICE).eval()
-    if compile_model:
-        # Static shapes: with --pad_multiple the model sees at most
-        # (block_size / pad_multiple) lengths x 5 batch sizes; allow that many graphs.
-        torch._dynamo.config.cache_size_limit = max(torch._dynamo.config.cache_size_limit, 64)
-        model = torch.compile(model, dynamic=False)
     if subject_ids is None and not test_ids:
         raise SystemExit("The checkpoint has no test split: pass --subjects.")
 
@@ -653,7 +631,6 @@ def process_run(
             rows_per_call=step_batch_size,
             padding_domain_id=padding_domain_id,
             padding_global_id=int(model.domain_offsets[padding_domain_id]),
-            pad_multiple=pad_multiple,
         )
 
         records.append({
@@ -783,11 +760,6 @@ def main() -> None:
                         help="Only with --source_domain diseases_death: permute only these "
                              "diseases (ICD-10 codes or token IDs); all other tokens stay "
                              "fixed as context. Fewer sources = much faster.")
-    parser.add_argument("--pad_multiple", type=int, default=1,
-                        help="Round each chunk's sequence length up to a multiple of this, and its "
-                             "rows to a power of 2. Only useful with --compile (fewer shapes).")
-    parser.add_argument("--compile", action="store_true",
-                        help="torch.compile the model (static shapes; use with --pad_multiple).")
     parser.add_argument("--dry_run", "--dryrun", action="store_true")
     args = parser.parse_args()
 
@@ -892,8 +864,6 @@ def main() -> None:
             source_domain=args.source_domain,
             target_disease_ids=target_disease_ids,
             source_disease_ids=source_disease_ids,
-            pad_multiple=args.pad_multiple,
-            compile_model=args.compile,
         )
 
 
