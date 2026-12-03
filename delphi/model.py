@@ -86,7 +86,7 @@ class DomainConfig:
     type: str = "categorical"
     at_birth: bool = False
     n_latent_tokens: Optional[int] = None
-    subdomain: Optional[str] = None        # filter tokens by metadata (e.g. "hla_a")
+    subdomain: Optional[Union[str, List[str]]] = None  # filter tokens by metadata (e.g. "hla_a"), or a list of values (union)
     subdomain_column: str = "locus"        # metadata column used for subdomain filtering
     token_value_column: Optional[str] = None  # collapse tokens by this metadata column (e.g. "allele_1field")
     parent: Optional[str] = None          # inherit config from this domain (resolved at load time)

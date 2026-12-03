@@ -113,7 +113,7 @@ class TokenDomain:
         subjects: Optional[set] = None,
         at_birth: bool = False,
         aggregation_strategy: Optional[Callable] = None,
-        subdomain: Optional[str] = None,
+        subdomain: Optional[Union[str, List[str]]] = None,
         subdomain_column: str = "locus",
         token_value_column: Optional[str] = None,
         metadata_file: str = "token_metadata.csv",
@@ -146,8 +146,10 @@ class TokenDomain:
                 f"Available: {meta_df.columns.tolist()}"
             )
 
-            # Filter metadata to this subdomain
-            sub_meta = meta_df[meta_df[subdomain_column] == subdomain]
+            # Filter metadata to this subdomain (one value, or a list of values: their union,
+            # e.g. [hla_drb1, hla_drb3, hla_drb4] with subdomain_column: gene)
+            sub_values = [subdomain] if isinstance(subdomain, str) else list(subdomain)
+            sub_meta = meta_df[meta_df[subdomain_column].isin(sub_values)]
             assert len(sub_meta) > 0, (
                 f"No tokens found for subdomain='{subdomain}' in column '{subdomain_column}'. "
                 f"Available values: {meta_df[subdomain_column].unique().tolist()}"
