@@ -80,7 +80,7 @@ if str(DELPHI_DIR) not in sys.path:
 _INVOCATION_CWD = Path.cwd()
 os.chdir(DELPHI_DIR)
 
-from data.dataset import DelphiCollateFn, DelphiDataset
+from data.dataset import DelphiBatch, DelphiCollateFn, DelphiDataset
 from auc.compute_aucs_unified import (
     _block_size, build_model, get_run, mlflow_client, run_id_from_path,
 )
@@ -159,7 +159,10 @@ def _make_shap_collate(model, domain_cfg) -> DelphiCollateFn:
     }
     return DelphiCollateFn(
         age_sampler=_NullAgeSampler(),
-        block_size=model.block_size,
+        # "auto": trim each batch to its longest real sequence. Every batch holds coalitions
+        # of one subject, so the length follows that subject's number of events instead of
+        # model.block_size. Padding is masked, so the logits are the same.
+        block_size="auto",
         domain_to_int=model.domain_to_int,
         domain_offsets=model.domain_offsets,
         padding_domain_id=model.domain_to_int["padding"],
@@ -318,6 +321,159 @@ def compute_subject_shap(
 
 
 # ---------------------------------------------------------------------------
+# Vectorized permutation SHAP (default). compute_subject_shap above is the
+# reference implementation: same permutations (same np.random calls), same phi.
+# ---------------------------------------------------------------------------
+
+def _base_batch(model, item: dict, continuous_domains: dict[str, int]) -> DelphiBatch:
+    """[1, real_count] batch of the subject's real tokens, in item order, on DEVICE.
+
+    Order does not matter to the model: the attention mask compares ages, not
+    positions, and _eval_logits picks the context token by age.
+    """
+    rc   = int(item["real_count"])
+    dom  = item["domain_ids"][:rc]
+    tok  = item["local_token_ids"][:rc]
+    ages = item["ages"][:rc]
+
+    offsets = torch.zeros(max(model.domain_offsets) + 1, dtype=tok.dtype)
+    for d_int, off in model.domain_offsets.items():
+        offsets[d_int] = off
+    glob = tok + offsets[dom]
+
+    cont_data, cont_pos = {}, {}
+    for name, n_latent in continuous_domains.items():
+        pos = (dom == model.domain_to_int[name]).nonzero(as_tuple=True)[0][:n_latent]
+        p = torch.zeros(1, n_latent, dtype=torch.long)
+        p[0, : pos.numel()] = pos
+        cont_pos[name]  = p
+        cont_data[name] = item["continuous"][name][None]
+
+    return DelphiBatch(
+        global_token_ids=glob[None],
+        domain_ids=dom[None],
+        ages=ages[None],
+        subject_ids=item["subject_id"].reshape(1),
+        continuous_data=cont_data,
+        continuous_positions=cont_pos,
+    ).to(DEVICE)
+
+
+@torch.no_grad()
+def _eval_logits_vec(model, batch, target_weights: torch.Tensor, target_ages: torch.Tensor) -> torch.Tensor:
+    """Same as _eval_logits, with the loop over targets replaced by one [B, T, T_d] comparison."""
+    _, _, h  = model(batch, return_embeddings=True)            # [B, T, n_embd]
+    ages     = batch.ages                                       # [B, T]
+    tok      = batch.global_token_ids
+    ta       = target_ages.to(ages.device)
+
+    valid     = (ages[:, :, None] < ta[None, None, :]) & (ages > PADDING_AGE + 1.0)[:, :, None]  # [B, T, T_d]
+    has_valid = valid.any(dim=1)                                                               # [B, T_d]
+    last_age  = torch.where(valid, ages[:, :, None], -float("inf")).max(dim=1, keepdim=True).values
+    at_last   = valid & (ages[:, :, None] == last_age)
+    last_pos  = torch.where(at_last, tok[:, :, None], -1).argmax(dim=1)                       # [B, T_d]
+
+    h_ctx = h.gather(1, last_pos[:, :, None].expand(-1, -1, h.shape[-1])).float()            # [B, T_d, n_embd]
+    return (h_ctx * target_weights[None]).sum(-1) * has_valid                                  # [B, T_d]
+
+
+def compute_subject_shap_fast(
+    model,
+    base: DelphiBatch,               # from _base_batch
+    src_positions: list[int],        # columns of the source tokens in base
+    src_ages: torch.Tensor,          # [S] on CPU
+    target_weights: torch.Tensor,    # [T_d, n_embd] on DEVICE
+    target_ages: torch.Tensor,       # [T_d] on CPU
+    n_permutations: int,
+    rows_per_call: int,
+    padding_domain_id: int,
+    padding_global_id: int,
+    pad_multiple: int = 1,
+) -> np.ndarray:
+    """Vectorized compute_subject_shap. All (S+1) * n_permutations coalitions are made at once
+    as masks: a source outside the coalition becomes padding (age, domain and token) in place.
+    The rows are evaluated in chunks of rows_per_call, across steps.
+
+    pad_multiple > 1 (for torch.compile): the sequence length of each chunk is rounded up to a
+    multiple of pad_multiple, and the number of rows up to a power of 2 (64 .. rows_per_call),
+    so that the model sees few distinct shapes. The extra rows repeat a real coalition and their
+    logits are dropped."""
+    S   = len(src_positions)
+    T_d = len(target_ages)
+    if S == 0 or T_d == 0:
+        return np.zeros((S, T_d), dtype=np.float32)
+    P = n_permutations
+
+    perms = np.stack([np.random.permutation(S) for _ in range(P)])     # [P, S], as the reference
+    rank  = np.empty_like(perms)
+    rank[np.arange(P)[:, None], perms] = np.arange(S)[None, :]          # rank[p, s] = step at which s joins
+    rank_t = torch.as_tensor(rank, device=DEVICE)
+
+    # Row r = step * P + p; source s is in the coalition iff rank[p, s] < step.
+    steps    = torch.arange(S + 1, device=DEVICE)
+    included = (rank_t[None] < steps[:, None, None]).reshape(-1, S)     # [(S+1)*P, S]
+
+    # Many coalitions repeat (step 0 is the same empty set in all P permutations, step 1 has only
+    # S distinct sets, ...): evaluate each distinct coalition once. Sorted by size, so the rows
+    # of one chunk have similar lengths.
+    uniq, inverse = torch.unique(included, dim=0, return_inverse=True)
+    order  = uniq.sum(1).argsort(stable=True)
+    uniq   = uniq[order]
+    R      = uniq.shape[0]
+    where  = torch.empty_like(order)
+    where[order] = torch.arange(R, device=DEVICE)
+    row_of = where[inverse]                                             # [(S+1)*P] -> row of uniq
+
+    cols  = torch.as_tensor(src_positions, device=DEVICE)
+    g0, d0, a0 = base.global_token_ids, base.domain_ids, base.ages     # [1, T]
+    logits = torch.empty(R, T_d, device=DEVICE)
+
+    T_full = g0.shape[1]
+    for start in range(0, R, rows_per_call):
+        inc = uniq[start : start + rows_per_call]                       # [b, S]
+        b   = inc.shape[0]
+        if pad_multiple > 1:
+            b_pad = min(rows_per_call, max(64, 1 << (b - 1).bit_length()))
+            if b_pad > b:
+                inc = torch.cat([inc, inc[:1].expand(b_pad - b, -1)])
+        n_rows = inc.shape[0]
+        # keep[r, t]: token t is in row r (all non-source tokens + the coalition's sources).
+        keep = torch.ones(n_rows, T_full, dtype=torch.bool, device=DEVICE)
+        keep[:, cols] = inc
+        # Compact: kept tokens first (stable, so their order is kept), cut to the longest row.
+        # Rows are sorted by coalition size, so the rows of one chunk have similar lengths.
+        n_keep = keep.sum(1)                                            # [n_rows]
+        L      = int(n_keep.max())
+        if pad_multiple > 1:
+            L = -(-L // pad_multiple) * pad_multiple
+        idx    = torch.argsort((~keep).to(torch.int8), dim=1, stable=True)[:, :L]   # [n_rows, min(L, T_full)]
+        if idx.shape[1] < L:                                            # L rounded past T_full
+            idx = torch.nn.functional.pad(idx, (0, L - idx.shape[1]))   # extra columns become filler below
+        filler = torch.arange(L, device=DEVICE)[None] >= n_keep[:, None]           # [n_rows, L]
+        g = g0.expand(n_rows, -1).gather(1, idx).masked_fill(filler, padding_global_id)
+        d = d0.expand(n_rows, -1).gather(1, idx).masked_fill(filler, padding_domain_id)
+        a = a0.expand(n_rows, -1).gather(1, idx).masked_fill(filler, PADDING_AGE)
+        # Continuous tokens are never sources, so they are always kept: new position = rank among kept.
+        new_pos = keep.long().cumsum(1) - 1                             # [n_rows, T_full]
+        batch = DelphiBatch(
+            global_token_ids=g, domain_ids=d, ages=a,
+            subject_ids=base.subject_ids.expand(n_rows),
+            continuous_data={k: v.expand(n_rows, -1) for k, v in base.continuous_data.items()},
+            continuous_positions={k: new_pos.gather(1, v.expand(n_rows, -1)).clamp(min=0)
+                                  for k, v in base.continuous_positions.items()},
+        )
+        logits[start : start + b] = _eval_logits_vec(model, batch, target_weights, target_ages)[:b]
+
+    L      = logits[row_of].view(S + 1, P, T_d)
+    marg   = (L[1:] - L[:-1]).reshape(-1, T_d)                          # row (k-1)*P + p: step k adds perms[p, k-1]
+    added  = torch.as_tensor(np.ascontiguousarray(perms.T).reshape(-1), device=DEVICE)
+    phi    = torch.zeros(S, T_d, device=DEVICE).index_add_(0, added, marg)
+
+    causal_mask = (src_ages[:, None] < target_ages[None, :]).to(DEVICE)  # [S, T_d]
+    return (phi * causal_mask / P).cpu().numpy().astype(np.float32)
+
+
+# ---------------------------------------------------------------------------
 # Per-run processing
 # ---------------------------------------------------------------------------
 
@@ -367,11 +523,18 @@ def process_run(
     source_domain: str = "diseases_death",
     target_disease_ids: Optional[set] = None,
     source_disease_ids: Optional[set] = None,
+    pad_multiple: int = 1,
+    compile_model: bool = False,
 ) -> None:
     logger.info(f"Loading model  run_id={run_id[:12]}  partition={partition_idx}/{n_partitions}  source={source_domain}")
     tokens_dir = Path(tokens_dir) if tokens_dir is not None else DELPHI_DIR / "data" / "transforms" / "tokens"
     model, domain_cfg, test_ids = load_model(run_id, ckpt_path, tokens_dir)
     model = model.to(DEVICE).eval()
+    if compile_model:
+        # Static shapes: with --pad_multiple the model sees at most
+        # (block_size / pad_multiple) lengths x 5 batch sizes; allow that many graphs.
+        torch._dynamo.config.cache_size_limit = max(torch._dynamo.config.cache_size_limit, 64)
+        model = torch.compile(model, dynamic=False)
     if subject_ids is None and not test_ids:
         raise SystemExit("The checkpoint has no test split: pass --subjects.")
 
@@ -479,17 +642,18 @@ def process_run(
         ]
         target_weights = torch.stack(weights).to(DEVICE)   # [T_d, n_embd]
 
-        phi = compute_subject_shap(
+        phi = compute_subject_shap_fast(
             model=model,
-            item=item,
+            base=_base_batch(model, item, continuous_domains),
             src_positions=src_positions,
             src_ages=src_ages,
             target_weights=target_weights,
             target_ages=tgt_ages,
-            collate=collate,
             n_permutations=n_permutations,
-            step_batch_size=step_batch_size,
+            rows_per_call=step_batch_size,
             padding_domain_id=padding_domain_id,
+            padding_global_id=int(model.domain_offsets[padding_domain_id]),
+            pad_multiple=pad_multiple,
         )
 
         records.append({
@@ -590,8 +754,9 @@ def main() -> None:
     parser.add_argument("--test_fold",      type=int, nargs="+", default=None,
                         help="With --experiment_id: restrict to these fold(s).")
     parser.add_argument("--n_permutations", type=int, default=200)
-    parser.add_argument("--batch_size",     type=int, default=256,
-                        help="Permutations per model call.")
+    parser.add_argument("--batch_size",     type=int, default=1024,
+                        help="Coalitions (sequences) per model call; one call can hold several "
+                             "permutation steps. Lower it if the GPU runs out of memory.")
     parser.add_argument("--n_partitions",   type=int, default=1,
                         help="Split subjects into this many partitions (default: 1 = no split).")
     parser.add_argument("--partition_idx",  type=int, default=0,
@@ -618,6 +783,11 @@ def main() -> None:
                         help="Only with --source_domain diseases_death: permute only these "
                              "diseases (ICD-10 codes or token IDs); all other tokens stay "
                              "fixed as context. Fewer sources = much faster.")
+    parser.add_argument("--pad_multiple", type=int, default=1,
+                        help="Round each chunk's sequence length up to a multiple of this, and its "
+                             "rows to a power of 2. Only useful with --compile (fewer shapes).")
+    parser.add_argument("--compile", action="store_true",
+                        help="torch.compile the model (static shapes; use with --pad_multiple).")
     parser.add_argument("--dry_run", "--dryrun", action="store_true")
     args = parser.parse_args()
 
@@ -722,6 +892,8 @@ def main() -> None:
             source_domain=args.source_domain,
             target_disease_ids=target_disease_ids,
             source_disease_ids=source_disease_ids,
+            pad_multiple=args.pad_multiple,
+            compile_model=args.compile,
         )
 
 
