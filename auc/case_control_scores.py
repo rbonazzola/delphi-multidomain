@@ -44,25 +44,57 @@ def read_cache_key(cache_dir):
     return json.loads((Path(cache_dir) / "key.json").read_text())
 
 
+def print_progress(min_interval=5.0):
+    """A progress callback for CachedEvaluation that prints each step, and the batches/bins of a step at most every
+    `min_interval` seconds, with the elapsed time."""
+    import time
+    start, last = time.monotonic(), [None, 0.0]
+
+    def report(step, n_steps, message, done=None, total=None):
+        now = time.monotonic()
+        new_step = (step, message) != last[0]
+        final = done is not None and total and done >= total
+        if not new_step and not final and now - last[1] < min_interval:
+            return
+        last[0], last[1] = (step, message), now
+        count = f" {done:,}/{total:,}" if done is not None and total else ""
+        elapsed = int(now - start)
+        print(f"[{elapsed // 60}:{elapsed % 60:02d}] step {step}/{n_steps}: {message}{count}", flush=True)
+    return report
+
+
 class CachedEvaluation:
     """A kept forward pass and its model: the scores of the cases and controls of any predicted token."""
 
-    def __init__(self, cache_dir, washout_days=DEFAULT_WASHOUT_DAYS, ckpt_path=None, n_jobs=8):
-        """ckpt_path: default, the checkpoint recorded in key.json (give it if the run directory moved)."""
+    STEPS = 5
+
+    def __init__(self, cache_dir, washout_days=DEFAULT_WASHOUT_DAYS, ckpt_path=None, n_jobs=8, progress=None):
+        """ckpt_path: default, the checkpoint recorded in key.json (give it if the run directory moved).
+        progress: callable(step, n_steps, message, done=None, total=None) to report the loading; default: print
+        each step with its elapsed time (`print_progress`). Pass False for no report."""
+        if progress is None:
+            progress = print_progress()
+        report = progress or (lambda *a, **k: None)
         self.cache_dir = Path(cache_dir)
         key = read_cache_key(self.cache_dir)
         ckpt_path = ckpt_path or key["ckpt"][0]
+        report(1, self.STEPS, "Loading the model (checkpoint and domain config)")
         self.model, self.domain_cfg, self.block_size = load_model(
             ckpt_path, key["data_root"], key["block_size"], key.get("dcfg") or (), key.get("domains"),
             key.get("domain_config_yaml"))
-        embeddings, tokens_df, offsets = load_forward_cache(self.cache_dir, self.block_size)
+        embeddings, tokens_df, offsets = load_forward_cache(
+            self.cache_dir, self.block_size, progress=lambda m, d=None, t=None: report(2, self.STEPS, m, d, t))
         self.subject_ids = tokens_df.groupby("subject_idx")["subject_id"].first()   # subject_idx -> subject_id
         self.predicted_tokens = [(d, t) for d in self.model.predicted_domains
                                  for t in range(self.model.embed._domain_vocab_sizes[d])]
         self.washout_days = washout_days
-        lookup, case_offset = case_control_lookup(tokens_df, self.predicted_tokens, washout_days, n_jobs)
+        lookup, case_offset = case_control_lookup(
+            tokens_df, self.predicted_tokens, washout_days, n_jobs,
+            progress=lambda m, d=None, t=None: report(3, self.STEPS, m, d, t))
+        report(4, self.STEPS, "Positions to score")
         self.positions, self.compact = score_positions(lookup, self.block_size, case_offset)
         del tokens_df, lookup
+        report(5, self.STEPS, f"Embeddings at the {len(self.positions):,} scored positions")
         self.scoring = ScoringInputs(self.model, embeddings, self.positions, self.block_size, offsets)
         del embeddings
         self._subject_of_position = self.subject_ids.reindex(self.positions // self.block_size).to_numpy()
@@ -70,6 +102,7 @@ class CachedEvaluation:
         # token can sum in another order, and a 1-ulp change of an fp16 score can change ties and the AUC.
         self._block_of = {(d, t): (d, tuple(ids)) for d, ids in token_blocks(self.predicted_tokens) for t in ids}
         self._last_block = (None, None)
+        report(self.STEPS, self.STEPS, "Done")
 
     def token_names(self, domain="diseases"):
         """{token_id: name} of a predicted domain, from its tokenizer.yaml."""
@@ -94,4 +127,4 @@ class CachedEvaluation:
         return pd.concat(rows, ignore_index=True) if rows else pd.DataFrame(columns=columns)
 
 
-__all__ = ["CachedEvaluation", "load_model", "read_cache_key"]
+__all__ = ["CachedEvaluation", "load_model", "print_progress", "read_cache_key"]

@@ -55,7 +55,7 @@ import torch
 import yaml
 from torch.utils.data import DataLoader
 
-from auc.aucs import DEFAULT_WASHOUT_DAYS, auc_filename, evaluate_aucs
+from auc.aucs import DEFAULT_WASHOUT_DAYS, auc_filename, evaluate_aucs, evaluate_count_aucs
 from data.dataset import DelphiDataset, DelphiCollateFn, AgeSampler
 from utils.ckpt_utils import load_model_from_checkpoint, strip_compiled_prefix, _domain_configs_from_spec
 from utils.mlflow_utils import setup_mlflow
@@ -373,7 +373,7 @@ def eval_jobs(args, subjects_arg, metadata, launch_dir, output_arg):
     else:
         splits = ["val", "test"] if args.split == "both" else [args.split]
         jobs = [(s, list(metadata[SPLIT_KEYS[s]]), s) for s in splits]
-    suffix = "_softmax" if args.score == "softmax" else ""
+    suffix = {"softmax": "_softmax", "count": "_count"}.get(args.score, "")
     jobs = [(label, ids, auc_filename(split, args.washout_days, suffix=suffix)) for label, ids, split in jobs]
     jobs = [(label, ids, launch_dir / out) for label, ids, out in jobs]
     if output_arg and len(jobs) == 1:
@@ -426,9 +426,11 @@ def main():
     ap.add_argument("--diseases", default=None,
                     help="File with the diseases to evaluate (a yaml list, e.g. config/disease_list/doi.yaml, "
                          "or one name per line). Default: every predicted token")
-    ap.add_argument("--score", choices=["logit", "softmax"], default="logit",
-                    help="AUC score: raw logit (default) or softmax over the domain vocabulary. "
-                         "See auc/aucs.py:evaluate_aucs")
+    ap.add_argument("--score", choices=["logit", "softmax", "count"], default="logit",
+                    help="AUC score: raw logit (default) or softmax over the domain vocabulary "
+                         "(see auc/aucs.py:evaluate_aucs); or count: a baseline without the model, the "
+                         "number of earlier diagnoses, with the same cases, controls and age bins "
+                         "(see auc/aucs.py:evaluate_count_aucs; no forward pass, no cache)")
     ap.add_argument("--washout_days", type=float, default=DEFAULT_WASHOUT_DAYS,
                     help="Score each case at the last token at least this many days before the "
                          "diagnosis (cases without one are dropped). Default: %(default)g. "
@@ -436,7 +438,8 @@ def main():
                          "See auc/aucs.py:evaluate_aucs")
     ap.add_argument("--output", default=None,
                     help="Output CSV. Default: aucs_washout{N}d.csv / aucs_val_washout{N}d.csv "
-                         "(aucs[_val]_softmax_washout{N}d.csv with --score softmax). "
+                         "(aucs[_val]_softmax_washout{N}d.csv with --score softmax, "
+                         "aucs[_val]_count_washout{N}d.csv with --score count). "
                          "With --split both the defaults are always used.")
     ap.add_argument("--log_mlflow", action="store_true",
                     help="Also log the CSV as a run artifact (the run must be in MLflow)")
@@ -531,6 +534,14 @@ def main():
                                 num_workers=args.num_workers, pin_memory=(DEVICE == "cuda"),
                                 collate_fn=collate)
             print(f"\n=== AUCs: {label} ({len(ids)} subjects) ===")
+            if args.score == "count":
+                auc_df = evaluate_count_aucs(model, loader, block_size=block_size, n_jobs=args.n_jobs,
+                                             run_id=args.runid, tokens=tokens, washout_days=args.washout_days)
+                auc_df.to_csv(output, index=False)
+                if logger is not None:
+                    logger.log_df_as_artifact(auc_df, filename=Path(output).name, artifact_path="aucs")
+                print(f"Done: {auc_df.shape} -> {output}")
+                continue
             cache = forward_cache_dir(args, launch_dir, ids, ckpt=file_id(ckpt_path), block_size=block_size,
                                       data_root=data_root, dcfg=args.dcfg, domains=args.domains,
                                       domain_config_yaml=args.domain_config_yaml)

@@ -19,6 +19,7 @@ from __future__ import annotations
 import gc
 import os
 import sys
+import threading
 import warnings
 from collections import defaultdict
 from pathlib import Path
@@ -292,13 +293,17 @@ def process_disease_scores(scores, token_id, lookup_disease):
     return rows
 
 
-def case_control_lookup(tokens_df, predicted_tokens, washout_days=DEFAULT_WASHOUT_DAYS, n_jobs=1):
+def case_control_lookup(tokens_df, predicted_tokens, washout_days=DEFAULT_WASHOUT_DAYS, n_jobs=1, progress=None):
     """Cases and controls of each token, as in evaluate_aucs: ({(domain, token_id): {(sex, (a0, a1)):
     (case global indices, control global indices)}}, case_offset). A case is scored at its index - case_offset
     (see compute_auc_from_indices); a control at its index: one random position (seed 42) per subject and age
     bin, among the subjects of the same sex without the token. tokens_df: as returned by
-    `_forward_pass_embeddings_and_tokens` or `load_forward_cache` (columns are added to it)."""
+    `_forward_pass_embeddings_and_tokens` or `load_forward_cache` (columns are added to it).
+    progress: optional callable(message, done=None, total=None), called at each step and after each sex x age
+    bin."""
+    report = progress if progress is not None else (lambda *a, **k: None)
     print("Building case/control indices...")
+    report(f"Cases and controls: washout ({washout_days:g} days)")
     if washout_days > 0:
         tokens_df = add_washout_previous(tokens_df, washout_days)
 
@@ -310,6 +315,7 @@ def case_control_lookup(tokens_df, predicted_tokens, washout_days=DEFAULT_WASHOU
         ).to_numpy()
 
     # Group tokens by sex and disease
+    report("Cases and controls: grouping the tokens by sex and disease")
     by_disease_dfs = {}
     case_subjects = dict(female={}, male={})
     ctrl_subjects = dict(female={}, male={})
@@ -361,12 +367,24 @@ def case_control_lookup(tokens_df, predicted_tokens, washout_days=DEFAULT_WASHOU
          disease_idx[sex_id])
         for sex, sex_id, a0, a1 in tqdm(tasks, desc="Case/ctrl indices")
     )
+    done = [0]
+    lock = threading.Lock()
+
+    def extract(*a):
+        out = extract_case_ctrl_for_sex_age(*a)
+        with lock:
+            done[0] += 1
+            report("Cases and controls: sex x age bins", done[0], len(tasks))
+        return out
+
+    report("Cases and controls: sex x age bins", 0, len(tasks))
     if n_jobs == 1:
-        results = [extract_case_ctrl_for_sex_age(*a) for a in _cc_args]
+        results = [extract(*a) for a in _cc_args]
     else:
         results = Parallel(n_jobs=n_jobs, backend="threading")(
-            delayed(extract_case_ctrl_for_sex_age)(*a) for a in _cc_args
+            delayed(extract)(*a) for a in _cc_args
         )
+    report("Cases and controls: building the lookup")
 
     ctrl_indices, case_indices = {}, {}
     for local_ctrl, local_case in results:
@@ -601,15 +619,18 @@ def _assemble_forward_outputs(embeddings, tokens_dfs, offsets, block_size):
     return all_output_embeddings, tokens_df, logit_offsets
 
 
-def load_forward_cache(cache_dir, block_size):
+def load_forward_cache(cache_dir, block_size, progress=None):
     """The outputs of `_forward_pass_embeddings_and_tokens` from its cache (batch_*.pt of a complete forward
-    pass, e.g. kept with compute_aucs_unified.py --keep_cache), on CPU, without the model or the data."""
+    pass, e.g. kept with compute_aucs_unified.py --keep_cache), on CPU, without the model or the data.
+    progress: optional callable(message, done=None, total=None), called after each batch is read."""
     parts = sorted(Path(cache_dir).glob("batch_*.pt"))
     if not parts:
         raise FileNotFoundError(f"No batch_*.pt in {cache_dir}")
     embeddings, tokens_dfs, offsets, batch_offset = [], [], defaultdict(list), 0
     has_offsets = False
-    for part in parts:
+    for i, part in enumerate(parts):
+        if progress is not None:
+            progress("Reading the forward pass (batches)", i, len(parts))
         cached = torch.load(part, map_location="cpu", weights_only=False)
         embeddings.append(cached["h"])
         df = cached["tokens_df"].copy()
@@ -620,6 +641,8 @@ def load_forward_cache(cache_dir, block_size):
             has_offsets = True
             for dname, off in cached["offsets"].items():
                 offsets[dname].append(off)
+    if progress is not None:
+        progress("Joining the batches (embeddings, tokens, sex and age bins)")
     return _assemble_forward_outputs(embeddings, tokens_dfs, offsets if has_offsets else None, block_size)
 
 
@@ -787,6 +810,88 @@ def evaluate_aucs(
           f"{len(predicted_tokens)} tokens")
 
     return auc_df
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+#  Baseline: number of earlier diagnoses as the score
+# ═══════════════════════════════════════════════════════════════════════════════
+
+def tokens_only(test_loader, block_size, int_to_domain, domain_offsets):
+    """tokens_df of `_forward_pass_embeddings_and_tokens` (global_idx, sex, age bin, ...) without the model:
+    the loader only. With the same loader settings, the positions are the same as in a forward pass."""
+    tokens_dfs, batch_offset = [], 0
+    for batch in tqdm(test_loader, desc="Tokens"):
+        df = batch_to_tokens_df(batch, int_to_domain, domain_offsets)
+        df["subject_idx"] += batch_offset
+        batch_offset += batch.global_token_ids.shape[0]
+        tokens_dfs.append(df)
+    tokens_df = pd.concat(tokens_dfs, ignore_index=True)
+    tokens_df = tokens_df.reset_index().rename(columns={"index": "global_idx"})
+    tokens_df["subject_idx"] = tokens_df.global_idx // block_size
+    return add_age_bin(add_sex_column(tokens_df))
+
+
+def count_scores(tokens_df, block_size, count_domains=("diseases",)):
+    """Flat [N_subj * block_size] score: at each position, the number of tokens of `count_domains` of the
+    same subject at that position or before it. At the position where a case is scored (the last token
+    before the washout), this is the number of diagnoses the model has seen."""
+    n_subj = int(tokens_df["subject_idx"].max()) + 1
+    flags = np.zeros(n_subj * block_size, dtype=np.float32)
+    flags[tokens_df["global_idx"].to_numpy()] = tokens_df["domain"].isin(count_domains).to_numpy()
+    return flags.reshape(n_subj, block_size).cumsum(axis=1).ravel()
+
+
+def evaluate_count_aucs(
+    model,
+    test_loader,
+    block_size: Optional[int] = None,
+    n_jobs: int = -1,
+    run_id: Optional[str] = None,
+    tokens: Optional[List[Tuple[str, int]]] = None,
+    washout_days: float = DEFAULT_WASHOUT_DAYS,
+    count_domains=("diseases",),
+) -> pd.DataFrame:
+    """Like `evaluate_aucs`, with the number of earlier diagnoses as the score instead of the model's
+    logit: the same cases and controls, positions, sex x age bins and washout, so the two AUC tables can
+    be compared row by row. The model is used only for its vocabulary layout and predicted tokens (no
+    forward pass). Same output columns, plus score = "count"."""
+    if not washout_days >= 0:
+        raise ValueError(f"washout_days must be >= 0, got {washout_days!r}")
+    block_size = block_size or model.block_size
+    tokens_df = tokens_only(test_loader, block_size, model.int_to_domain, model.domain_offsets)
+    scores_all = count_scores(tokens_df, block_size, count_domains)
+
+    predicted_tokens = [
+        (dname, tid)
+        for dname in model.predicted_domains
+        for tid in range(model.embed._domain_vocab_sizes[dname])
+    ]
+    if tokens is not None:
+        requested = set(tokens)
+        predicted_tokens = [t for t in predicted_tokens if t in requested]
+
+    case_ctrl_lookup, case_offset = case_control_lookup(tokens_df, predicted_tokens, washout_days, n_jobs)
+    del tokens_df
+    gc.collect()
+    positions, compact = score_positions(case_ctrl_lookup, block_size, case_offset)
+    scores = scores_all[positions]
+    del scores_all
+
+    with Parallel(n_jobs=n_jobs, backend="loky" if n_jobs != 1 else "sequential") as pool:
+        results = pool(delayed(process_disease_scores)(scores, tok, compact.get(tok, {}))
+                       for tok in tqdm(predicted_tokens, desc="AUC computation (count)"))
+
+    auc_df = pd.DataFrame([row for sub in results for row in sub])
+    auc_df = auc_df.drop(columns=["auc_bootstrap_mean", "auc_bootstrap_std"], errors="ignore")
+    if run_id is not None:
+        auc_df = auc_df.assign(runid=run_id, block_size=block_size)
+    auc_df = auc_df.assign(washout_days=washout_days, score="count")
+    columns_order = [c for c in [
+        "runid", "domain", "token_id", "sex", "age_start", "age_end", "n_case", "n_ctrl",
+        "auc_delong", "auc_delong_var", "mann_u", "mann_p", "block_size", "washout_days", "score",
+    ] if c in auc_df.columns]
+    print(f"Count AUCs: {len(auc_df)} rows, {len(predicted_tokens)} tokens")
+    return auc_df[columns_order]
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
