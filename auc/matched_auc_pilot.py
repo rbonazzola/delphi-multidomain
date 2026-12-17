@@ -46,9 +46,12 @@ pass: any token of the domain is then one matrix-vector product, so new diseases
 forward pass. Logits are computed as on CPU in evaluate_aucs (fp32 product, rounded to fp16), on
 any device. Delete the file to recompute.
 
-Outputs, in <output_dir>/: summary_tokens.tsv (one row per disease), timing.json, and per disease
-<domain><id>/: summary.json, cases.csv, pairs.parquet, current_strata_*.csv,
-n_controls_distribution.csv.
+Outputs, in <output_dir>/: summary_tokens.tsv (one row per disease; se, se_age_gt0 = SD of the
+per-case contributions / sqrt(n cases), control sampling not included), summary_age_bands.tsv (matched
+AUROC per disease and 10-year band of the age of the case, cases scored at age > 0), timing.json, and
+per disease <domain><id>/: summary.json, cases.csv, pairs.parquet, current_strata_*.csv,
+n_controls_distribution.csv. summary_tokens.tsv and summary_age_bands.tsv are aggregates (no subject
+ids); cases.csv and pairs.parquet are individual-level.
 
 Usage:
     python auc/matched_auc_pilot.py --runid c86329f410594d28827e637b0b401ef9 --disease_id 590
@@ -399,6 +402,17 @@ def match_token(df, token, name, scores_at, lookup, indexes, args, out, meta, ex
     boot = np.random.default_rng(args.seed + 1)
     cv = contrib.contribution.to_numpy()
     bs = np.array([cv[boot.integers(0, len(cv), len(cv))].mean() for _ in range(args.n_bootstrap)])
+    # SE over cases (control sampling not included): aggregate, safe to move between cohorts
+    se_all = float(cv.std(ddof=1) / np.sqrt(len(cv))) if len(cv) > 1 else None
+    cv_pos = contrib.contribution[age_pos].to_numpy()
+    se_age_pos = float(cv_pos.std(ddof=1) / np.sqrt(len(cv_pos))) if len(cv_pos) > 1 else None
+    # matched AUROC by 10-year band of the age of the case (cases scored at age > 0), for age standardisation
+    band = np.floor(occ.loc[contrib.index, "score_age"].to_numpy()[age_pos] / DAYS_PER_YEAR / 10).astype(int) * 10
+    by_band = []
+    for b in np.unique(band):
+        x = cv_pos[band == b]
+        by_band.append({"age_from": int(b), "n_cases": int(len(x)), "matched_auc": float(x.mean()),
+                        "se": float(x.std(ddof=1) / np.sqrt(len(x))) if len(x) > 1 else None})
 
     # ── current method restricted to the retained occurrences ──
     retained_pos = np.sort(occ.loc[occ.n_controls > 0, "score_pos"].to_numpy())
@@ -424,6 +438,8 @@ def match_token(df, token, name, scores_at, lookup, indexes, args, out, meta, ex
         "matched_auc": matched_auc,
         "matched_auc_score_age_gt0": matched_auc_age_pos, "n_cases_score_age_gt0": int(age_pos.sum()),
         "matched_auc_bootstrap_95ci_cases_only": [float(np.percentile(bs, 2.5)), float(np.percentile(bs, 97.5))],
+        "matched_auc_se_cases_only": se_all, "matched_auc_score_age_gt0_se_cases_only": se_age_pos,
+        "matched_auc_by_age_band_score_age_gt0": by_band,
         "n_controls_per_case": {"min": int(dist.min()), "q25": float(dist.quantile(.25)),
                                 "median": float(dist.median()), "q75": float(dist.quantile(.75)),
                                 "max": int(dist.max()), "mean": float(dist.mean()),
@@ -560,7 +576,7 @@ def main():
     timing["prepare_tokens_and_index"] = time.time() - t0
     print(f"Birth dates: {dob_source}; {extra['n_subj_no_dob']} subjects without one")
 
-    rows, t_tokens = [], {}
+    rows, bands, t_tokens = [], [], {}
     t_all = time.time()
     timing["current_method_lookup"] = 0.0
     lookup_all = {}
@@ -583,6 +599,7 @@ def main():
             continue
         rows.append({"domain": token[0], "token_id": token[1], "name": name,
                      "matched_auc": s["matched_auc"], "matched_auc_age_gt0": s["matched_auc_score_age_gt0"],
+                     "se": s["matched_auc_se_cases_only"], "se_age_gt0": s["matched_auc_score_age_gt0_se_cases_only"],
                      "n_cases_matched": s["cases"]["matched"], "n_cases_age_gt0": s["n_cases_score_age_gt0"],
                      "current_auc": s["current_all_cases"]["auc_ncase_weighted"],
                      "n_cases_current": s["current_all_cases"]["n_cases"],
@@ -594,12 +611,15 @@ def main():
                      "scored_at_age0": s["cases"]["scored_at_age_0"],
                      "ctrl_min": s["n_controls_per_case"]["min"], "ctrl_median": s["n_controls_per_case"]["median"],
                      "seconds": t_tokens[f"{token[0]}{token[1]}"]})
+        bands += [{"domain": token[0], "token_id": token[1], "name": name, **b}
+                  for b in s["matched_auc_by_age_band_score_age_gt0"]]
         print(f"[{n}/{len(tokens)}] {token} {name}: matched {s['matched_auc']:.4f} "
               f"(age>0 {s['matched_auc_score_age_gt0']}), current {s['current_all_cases']['auc_ncase_weighted']}, "
               f"{s['cases']['matched']} cases, {t_tokens[f'{token[0]}{token[1]}']:.1f} s", flush=True)
     timing["all_tokens"] = time.time() - t_all
     timing["total"] = time.time() - t_start
     pd.DataFrame(rows).to_csv(out / "summary_tokens.tsv", sep="\t", index=False)
+    pd.DataFrame(bands).to_csv(out / "summary_age_bands.tsv", sep="\t", index=False)
     (out / "timing.json").write_text(json.dumps({**timing, "n_tokens": len(tokens), "per_token": t_tokens}, indent=1))
     print(json.dumps(timing, indent=1))
     print(f"Outputs in {out.resolve()}")
