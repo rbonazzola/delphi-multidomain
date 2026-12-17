@@ -278,6 +278,24 @@ class Scorer:
         return scores_at
 
 
+class PriorCountScorer:
+    """Score without the model: the number of tokens of `domain` (e.g. diagnoses) of the same subject up to and
+    including the position (one row per global_idx, as tokens_df). The same score for every disease."""
+
+    def __init__(self, df, domain):
+        valid = df["age"].to_numpy() >= 0
+        is_dom = (df["domain"].astype(str).to_numpy() == domain) & valid
+        self.count = pd.Series(is_dom.astype(np.int32)).groupby(df["subject_idx"].to_numpy()).cumsum().to_numpy()
+        self.valid = valid
+
+    def for_token(self, token_id):
+        def scores_at(pos):
+            pos = np.asarray(pos, dtype=np.int64)
+            assert self.valid[pos].all(), "score requested at a padding position"
+            return self.count[pos].astype(np.float32)
+        return scores_at
+
+
 # ── tokens to evaluate ───────────────────────────────────────────────────────
 
 def resolve_tokens(args, vocab):
@@ -427,6 +445,7 @@ def match_token(df, token, name, scores_at, lookup, indexes, args, out, meta, ex
         out / "n_controls_distribution.csv")
 
     summary = {
+        "score": meta.get("score", "model"),
         "run_id": meta["run_id"], "checkpoint": meta["checkpoint"], "split": meta["split"],
         "subjects": meta["subjects"], "n_subjects_split": int(meta["n_subjects"]), "data_root": meta["data_root"],
         "block_size": meta["block_size"], "token": {"domain": domain, "token_id": disease_id, "name": name},
@@ -483,6 +502,10 @@ def main():
     ap.add_argument("--year_tol", type=int, default=1)
     ap.add_argument("--n_controls", type=int, default=50)
     ap.add_argument("--seed", type=int, default=20261216)
+    ap.add_argument("--score", choices=["model", "n_prior_diagnoses"], default="model",
+                    help="model: the logit of the disease (default). n_prior_diagnoses: no model, the number of tokens "
+                         "of --domain of the subject up to the scoring position (same score for every disease); "
+                         "still reads (or builds) the embedding cache, for the token table")
     ap.add_argument("--n_bootstrap", type=int, default=1000, help="Case-level bootstrap of the matched AUROC")
     ap.add_argument("--birth_file", default="data/datasets/year_and_month_of_birth.txt",
                     help="UKB year_and_month_of_birth.txt (eid, year, month) or a CSV with subject_id, dob")
@@ -548,7 +571,8 @@ def main():
     tokens = [(args.domain, t) for t in token_ids]
     tokens_df = cache["tokens_df"]
     tokens_df = tokens_df.assign(domain=tokens_df["domain"].astype(str))  # categorical breaks groupby in aucs.py
-    scorer = Scorer(cache)
+    scorer = Scorer(cache) if args.score == "model" else None
+    meta = {**meta, "score": args.score}
     del cache
     print(f"{meta['n_subjects']} subjects, block_size {meta['block_size']}, {len(tokens)} token(s)")
 
@@ -573,6 +597,8 @@ def main():
         m = valid & (year >= 0) & (sex == s)
         indexes[s] = ControlIndex(df["subject_id"].to_numpy()[m], subj_idx[m], age[m], year[m],
                                   df["global_idx"].to_numpy()[m].astype(np.int64))
+    if scorer is None:
+        scorer = PriorCountScorer(df, args.domain)
     timing["prepare_tokens_and_index"] = time.time() - t0
     print(f"Birth dates: {dob_source}; {extra['n_subj_no_dob']} subjects without one")
 
