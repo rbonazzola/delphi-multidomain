@@ -34,6 +34,8 @@ import torch
 from joblib import Parallel, delayed
 from tqdm import tqdm
 
+from auc.risk_sets import RiskSetSpec
+
 warnings.filterwarnings("ignore")
 
 DAYS_PER_YEAR = 365.25
@@ -293,15 +295,38 @@ def process_disease_scores(scores, token_id, lookup_disease):
     return rows
 
 
-def case_control_lookup(tokens_df, predicted_tokens, washout_days=DEFAULT_WASHOUT_DAYS, n_jobs=1, progress=None):
+def case_control_lookup(
+    tokens_df,
+    predicted_tokens,
+    washout_days=DEFAULT_WASHOUT_DAYS,
+    n_jobs=1,
+    progress=None,
+    risk_set_spec: Optional[RiskSetSpec] = None,
+):
     """Cases and controls of each token, as in evaluate_aucs: ({(domain, token_id): {(sex, (a0, a1)):
     (case global indices, control global indices)}}, case_offset). A case is scored at its index - case_offset
     (see compute_auc_from_indices); a control at its index: one random position (seed 42) per subject and age
     bin, among the subjects of the same sex without the token. tokens_df: as returned by
     `_forward_pass_embeddings_and_tokens` or `load_forward_cache` (columns are added to it).
     progress: optional callable(message, done=None, total=None), called at each step and after each sex x age
-    bin."""
+    bin.
+    risk_set_spec: optional RiskSetSpec; only never + none + all is supported here (see evaluate_aucs)."""
     report = progress if progress is not None else (lambda *a, **k: None)
+    risk_set_spec = risk_set_spec or RiskSetSpec(
+        control_definition="never",
+        censoring_policy="none",
+    )
+    if risk_set_spec.control_definition != "never" or risk_set_spec.censoring_policy != "none":
+        raise NotImplementedError(
+            "The legacy token-index evaluator currently supports only "
+            "control_definition='never' with censoring_policy='none'. "
+            "Use build_risk_sets for the new per-case risk-set path."
+        )
+    if risk_set_spec.matching_method != "all":
+        raise NotImplementedError(
+            "The legacy token-index evaluator does not yet support sampled matching."
+        )
+
     print("Building case/control indices...")
     report(f"Cases and controls: washout ({washout_days:g} days)")
     if washout_days > 0:
@@ -666,6 +691,7 @@ def evaluate_aucs(
     tokens: Optional[List[Tuple[str, int]]] = None,
     cache_dir: Optional[str | Path] = None,
     washout_days: float = DEFAULT_WASHOUT_DAYS,
+    risk_set_spec: Optional[RiskSetSpec] = None,
 ) -> pd.DataFrame:
     """
     Evaluate AUCs for all predicted diseases.
@@ -711,6 +737,11 @@ def evaluate_aucs(
         1: any earlier day. 0: the token right before the diagnosis token, whatever its date (the
         behavior before 2026-10-09; reproduces earlier aucs.csv files). Controls are scored as
         before, whatever this value.
+    risk_set_spec : RiskSetSpec, optional
+        Explicit control/risk-set configuration. The current legacy evaluator
+        accepts ``never + none + all`` and preserves the historical behavior;
+        per-case ``not_yet`` risk sets are implemented by ``auc.risk_sets``
+        but are not silently substituted into this legacy index path yet.
 
     Returns
     -------
@@ -747,7 +778,9 @@ def evaluate_aucs(
             raise ValueError(f"tokens not among the model's predicted tokens: {sorted(unknown)}")
         predicted_tokens = [t for t in predicted_tokens if t in requested]
 
-    case_ctrl_lookup, case_offset = case_control_lookup(tokens_df, predicted_tokens, washout_days, n_jobs)
+    case_ctrl_lookup, case_offset = case_control_lookup(
+        tokens_df, predicted_tokens, washout_days, n_jobs, risk_set_spec=risk_set_spec
+    )
     del tokens_df
     gc.collect()
 
